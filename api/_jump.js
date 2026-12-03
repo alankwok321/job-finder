@@ -76,7 +76,35 @@ function isTransientJumpError(err) {
     || /socket hang up|network socket disconnected|secure TLS connection|TLS|SSL|connection reset|connection closed|timeout/i.test(message);
 }
 
+const JUMP_BLOCKED_MESSAGE = 'JUMP 已啟用 Cloudflare 機械人驗證，伺服器暫時無法直接讀取職位。請按「在 JUMP 開啟」用你的瀏覽器查看，再把廣告內容貼上分析。';
+
+function looksLikeCloudflareChallenge(status, headers = {}, body = '') {
+  const mitigated = String(headers['cf-mitigated'] || '').toLowerCase() === 'challenge';
+  const text = typeof body === 'string' ? body.slice(0, 20000) : '';
+  const challengeBody = /challenge-platform|cf-chl-|Just a moment|正在執行安全驗證|請稍候\.\.\./i.test(text);
+  return mitigated || ((status === 403 || status === 503 || status === 429) && challengeBody) || (status === 200 && /challenge-platform|cf-chl-/i.test(text));
+}
+
+class JumpBlockedError extends Error {
+  constructor() {
+    super(JUMP_BLOCKED_MESSAGE);
+    this.code = 'JUMP_BLOCKED';
+  }
+}
+
+function sendJumpError(res, err, jumpUrl) {
+  if (err?.code === 'JUMP_BLOCKED') {
+    return res.status(503).json({ error: err.message, blocked: true, jumpUrl });
+  }
+  return res.status(502).json({ error: getJumpErrorMessage(err), jumpUrl });
+}
+
 function getJumpErrorMessage(err) {
+  if (err?.code === 'JUMP_BLOCKED') return JUMP_BLOCKED_MESSAGE;
+  const status = err?.response?.status;
+  if (status === 403) return 'JUMP 拒絕了伺服器的連線（403），請稍後再試，或在 JUMP 開啟後貼上廣告內容。';
+  if (status === 404) return '找不到這個 JUMP 職位，可能已下架。';
+  if (status) return `JUMP 回應錯誤（${status}），請稍後再試。`;
   const message = err?.message || String(err);
   if (err?.code === 'ECONNABORTED' || /timeout/i.test(message)) {
     return `JUMP 在 ${Math.round(JUMP_TIMEOUT_MS / 1000)} 秒內沒有回應，請稍後再試。`;
@@ -96,8 +124,15 @@ async function fetchJumpHtml(url, label = 'JUMP page') {
         httpAgent: agent,
         httpsAgent: agent,
       });
+      if (looksLikeCloudflareChallenge(response.status, response.headers, response.data)) {
+        throw new JumpBlockedError();
+      }
       return response.data;
     } catch (err) {
+      if (err?.code === 'JUMP_BLOCKED') throw err;
+      if (err?.response && looksLikeCloudflareChallenge(err.response.status, err.response.headers, err.response.data)) {
+        throw new JumpBlockedError();
+      }
       lastErr = err;
       if (!isTransientJumpError(err) || attempt === JUMP_RETRY_COUNT) break;
       const delay = 400 * attempt;
@@ -106,7 +141,7 @@ async function fetchJumpHtml(url, label = 'JUMP page') {
     }
   }
 
-  throw new Error(getJumpErrorMessage(lastErr));
+  throw lastErr;
 }
 
 function parseSearchHtml(html, page) {
@@ -137,6 +172,20 @@ function parseSearchHtml(html, page) {
   const hasNextPage = $('a[href*="Page=' + (currentPage + 1) + '"], .next:not(.disabled), [class*="next"]:not(.disabled)').length > 0;
 
   return { jobs, total, currentPage, hasNextPage };
+}
+
+const IGNORED_SECTIONS = ['Login', 'Password', 'Similar', 'Enquiries', '最新'];
+
+function buildSearchUrl({ q = '', page = 1, industryId = '' } = {}) {
+  const params = new URLSearchParams();
+  if (q) params.append('Keyword', q);
+  if (parseInt(page, 10) > 1) params.append('Page', String(parseInt(page, 10)));
+  if (industryId) params.append('IndustryID', industryId);
+  return `https://jump.mingpao.com/job/search/Jobs?${params}`;
+}
+
+function buildJobUrl(id) {
+  return `https://jump.mingpao.com/job/detail/Jobs/2/${encodeURIComponent(id)}/`;
 }
 
 function parseJobHtml(html, id, url) {
@@ -206,6 +255,7 @@ function parseJobHtml(html, id, url) {
   const sections = {};
   $('h5.title').each((i, el) => {
     const sectionTitle = $(el).text().trim();
+    if (IGNORED_SECTIONS.some(word => sectionTitle.includes(word))) return;
     const items = [];
     let next = $(el).next();
     while (next.length && next.prop('tagName') !== 'H5') {
@@ -227,6 +277,9 @@ function parseJobHtml(html, id, url) {
 }
 
 module.exports = {
+  buildSearchUrl,
+  buildJobUrl,
+  sendJumpError,
   fetchJumpHtml,
   getJumpErrorMessage,
   parseSearchHtml,
