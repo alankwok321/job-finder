@@ -1,18 +1,13 @@
-const { fetchJumpHtml, getJumpErrorMessage, parseSearchHtml } = require('./_jump');
+const { buildSearchUrl, fetchJumpHtml, parseSearchHtml, sendJumpError } = require('./_jump');
 
 module.exports = async function handler(req, res) {
+  const { q = '', page = 1, industryId = '' } = req.query;
+  const url = buildSearchUrl({ q, page, industryId });
   try {
-    const { q = '', page = 1, industryId = '' } = req.query;
-    const params = new URLSearchParams();
-    if (q) params.append('Keyword', q);
-    if (page > 1) params.append('Page', page);
-    if (industryId) params.append('IndustryID', industryId);
-
-    const url = `https://jump.mingpao.com/job/search/Jobs?${params}`;
     const html = await fetchJumpHtml(url, 'JUMP search');
-    res.status(200).json(parseSearchHtml(html, page));
+    return res.status(200).json({ ...parseSearchHtml(html, page), jumpUrl: url });
   } catch (err) {
     console.error('Search error:', err.message);
-    res.status(500).json({ error: getJumpErrorMessage(err) });
+    return sendJumpError(res, err, url);
   }
 };

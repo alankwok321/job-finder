@@ -841,6 +841,7 @@
       <option value="16">製造業</option>
     </select>
     <button class="btn btn-primary" onclick="doSearch()">搜尋</button>
+    <button class="btn btn-secondary" onclick="showPasteJob()" title="JUMP 讀取不到時，可直接貼上廣告內容">📋 貼上廣告</button>
   </div>
 </div>
 
@@ -1282,6 +1283,32 @@ function getJumpUiErrorMessage(err) {
   return getSearchErrorMessage(err);
 }
 
+async function readJumpResponse(resp) {
+  let data;
+  try {
+    data = await resp.json();
+  } catch {
+    throw new Error(`伺服器回應錯誤（${resp.status}）`);
+  }
+  if (!resp.ok || data.error) {
+    const err = new Error(data.error || `伺服器回應錯誤（${resp.status}）`);
+    err.blocked = Boolean(data.blocked);
+    err.jumpUrl = data.jumpUrl || '';
+    throw err;
+  }
+  return data;
+}
+
+function renderJumpFallbackButtons(err, retryHtml) {
+  const openBtn = err.jumpUrl
+    ? `<a class="btn btn-secondary" href="${escHtml(err.jumpUrl)}" target="_blank" rel="noopener">🔗 在 JUMP 開啟</a>`
+    : '';
+  return `<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:6px">
+    ${retryHtml}${openBtn}
+    <button class="btn btn-secondary" onclick="showPasteJob('${escAttr(err.jumpUrl || '')}')">📋 貼上廣告內容</button>
+  </div>`;
+}
+
 async function doSearch(resetPage = true) {
   const q = document.getElementById('searchInput').value.trim();
   const industryId = document.getElementById('industrySelect').value;
@@ -1307,9 +1334,7 @@ async function doSearch(resetPage = true) {
   try {
     const params = new URLSearchParams({ q, industryId, page: state.currentPage });
     const resp = await fetch(`/api/search?${params}`);
-    const data = await resp.json();
-
-    if (data.error) throw new Error(data.error);
+    const data = await readJumpResponse(resp);
 
     if (resetPage) {
       state.jobs = data.jobs;
@@ -1339,7 +1364,7 @@ async function doSearch(resetPage = true) {
     listEl.innerHTML = `<div class="loading" style="color:#e74c3c;flex-direction:column;gap:8px;padding:20px">
       <div>⚠️ 搜尋失敗</div>
       <div style="font-size:0.8rem">${escHtml(getSearchErrorMessage(err))}</div>
-      <button class="btn btn-secondary" style="margin-top:6px" onclick="doSearch(true)">重新搜尋</button>
+      ${renderJumpFallbackButtons(err, '<button class="btn btn-secondary" onclick="doSearch(true)">重新搜尋</button>')}
     </div>`;
   }
 }
@@ -1412,11 +1437,10 @@ async function loadJobDetail(job) {
 
   try {
     // Fetch job detail
-    const resp = await fetch(`/api/job/${job.adId}`, { signal: controller.signal });
-    const jobData = await resp.json();
-
+    const resp = await fetch(`/api/job/${encodeURIComponent(job.adId)}`, { signal: controller.signal });
     if (!isCurrentDetailRequest(requestId)) return;
-    if (jobData.error) throw new Error(jobData.error);
+    const jobData = await readJumpResponse(resp);
+    if (!isCurrentDetailRequest(requestId)) return;
 
     state.jobTitle = jobData.title || job.title;
     state.jobCompany = jobData.company || job.company;
@@ -1427,20 +1451,7 @@ async function loadJobDetail(job) {
     state.jobAddressSource = '';
     state.jobPrincipal = '';
 
-    // Render job header
-    detailPanel.innerHTML = renderJobHeader(jobData, job);
-
-    // Parse requirements
-    renderParsingSection(detailPanel);
-    // Run lookup and parsing in parallel
-    const [_, lookupData] = await Promise.all([
-      parseJobRequirements(jobData, requestId, controller.signal),
-      lookupCompanyInfo(state.jobCompany, requestId, controller.signal)
-    ]);
-    if (!isCurrentDetailRequest(requestId)) return;
-    applyLookupData(lookupData);
-    // Now generate cover letter with both lookup + parsed requirements available
-    await generateCoverLetter(requestId, controller.signal);
+    await runJobPipeline(jobData, job, requestId, controller.signal);
 
   } catch (err) {
     if (err.name === 'AbortError' || !isCurrentDetailRequest(requestId)) return;
@@ -1450,10 +1461,108 @@ async function loadJobDetail(job) {
       <div class="card">
         <div class="card-body" style="color:#e74c3c;padding:20px;display:flex;flex-direction:column;gap:10px">
           <div>⚠️ 載入失敗：${escHtml(message)}</div>
-          <button class="btn btn-secondary" onclick="loadJobDetail(${retryJob})">重新載入</button>
+          ${renderJumpFallbackButtons(err, `<button class="btn btn-secondary" onclick="loadJobDetail(${retryJob})">重新載入</button>`)}
         </div>
       </div>
     `;
+  }
+}
+
+// Shared by JUMP jobs and pasted ads: header → parse + lookup → cover letter
+async function runJobPipeline(jobData, job, requestId, signal, preParsed) {
+  const detailPanel = document.getElementById('detailPanel');
+  detailPanel.innerHTML = renderJobHeader(jobData, job);
+  renderParsingSection(detailPanel);
+  const [, lookupData] = await Promise.all([
+    parseJobRequirements(jobData, requestId, signal, preParsed),
+    lookupCompanyInfo(state.jobCompany, requestId, signal)
+  ]);
+  if (!isCurrentDetailRequest(requestId)) return;
+  applyLookupData(lookupData);
+  await generateCoverLetter(requestId, signal);
+}
+
+// Paste mode: for when JUMP blocks the server (Cloudflare) or the ad is from another site
+function showPasteJob(jumpUrl = '') {
+  state.activeDetailRequestId++;
+  if (state.detailAbortController) state.detailAbortController.abort();
+  document.querySelectorAll('.job-card').forEach(c => c.classList.remove('active'));
+  const detailPanel = document.getElementById('detailPanel');
+  detailPanel.innerHTML = `
+    <div class="card">
+      <div class="card-header"><h3>📋 貼上職位廣告</h3></div>
+      <div class="card-body" style="display:flex;flex-direction:column;gap:10px">
+        <p style="font-size:0.88rem;color:var(--text-muted);margin:0">
+          在瀏覽器打開職位廣告，全選（Ctrl/Cmd + A）並複製，然後貼在下面。系統會照常分析要求、查找學校資料和生成求職信。
+          ${jumpUrl ? `<br><a href="${escHtml(jumpUrl)}" target="_blank" rel="noopener">🔗 在 JUMP 開啟</a>` : ''}
+        </p>
+        <textarea id="pastedJobText" style="min-height:260px;width:100%;box-sizing:border-box" placeholder="在此貼上職位廣告內容…"></textarea>
+        <input id="pastedJobUrl" type="url" value="${escHtml(jumpUrl.includes('/detail/') ? jumpUrl : '')}" placeholder="廣告網址（選填）" style="width:100%;box-sizing:border-box">
+        <button class="btn btn-primary" onclick="analyzePastedJob()">分析並生成求職信</button>
+      </div>
+    </div>`;
+  document.getElementById('pastedJobText').focus();
+}
+
+async function analyzePastedJob() {
+  const text = document.getElementById('pastedJobText').value.trim();
+  const url = document.getElementById('pastedJobUrl').value.trim();
+  if (text.length < 30) {
+    showToast('請先貼上完整的職位廣告內容');
+    return;
+  }
+
+  const requestId = state.activeDetailRequestId + 1;
+  state.activeDetailRequestId = requestId;
+  if (state.detailAbortController) state.detailAbortController.abort();
+  const controller = new AbortController();
+  state.detailAbortController = controller;
+
+  const adId = url.match(/\/Jobs\/\d+\/(\d+)/)?.[1] || `pasted-${Date.now()}`;
+  Object.assign(state, {
+    activeJobId: adId, checklistData: [], coverLetter: '', jobEmail: '', jobTitle: '', jobCompany: '',
+    jobUrl: url, jobAddress: '', jobPostingAddress: '', jobAddressSource: '', jobPrincipal: '',
+  });
+
+  const detailPanel = document.getElementById('detailPanel');
+  detailPanel.innerHTML = `<div class="loading"><div class="spinner"></div>AI 讀取廣告內容中…</div>`;
+
+  try {
+    setAiStatus('busy', '分析職位中');
+    const resp = await fetch('/api/parse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({ jobText: text, model: state.aiModel })
+    });
+    const parsed = await resp.json();
+    if (!isCurrentDetailRequest(requestId)) return;
+    if (!resp.ok || parsed.error) throw new Error(parsed.error || `伺服器回應錯誤（${resp.status}）`);
+
+    const jobData = {
+      id: adId,
+      title: parsed.title || '',
+      company: parsed.company || '',
+      email: parsed.contactEmail || '',
+      meta: {},
+      sections: {},
+      enquiries: '',
+      bodyText: text,
+      url,
+    };
+    state.jobTitle = jobData.title;
+    state.jobCompany = jobData.company;
+    state.jobEmail = jobData.email;
+
+    await runJobPipeline(jobData, { adId, title: jobData.title, company: jobData.company }, requestId, controller.signal, parsed);
+  } catch (err) {
+    if (err.name === 'AbortError' || !isCurrentDetailRequest(requestId)) return;
+    setAiStatus('error', '職位分析失敗', err.message);
+    detailPanel.innerHTML = `
+      <div class="card"><div class="card-body" style="color:#e74c3c;padding:20px;display:flex;flex-direction:column;gap:10px">
+        <div>⚠️ 分析失敗：${escHtml(err.message)}</div>
+        <button class="btn btn-secondary" onclick="showPasteJob()">重新貼上</button>
+      </div></div>`;
   }
 }
 
@@ -1527,10 +1636,10 @@ function renderParsingSection(detailPanel) {
   `;
 }
 
-async function parseJobRequirements(jobData, requestId, signal) {
+async function parseJobRequirements(jobData, requestId, signal, preParsed) {
   try {
     setAiStatus('busy', '分析職位中');
-    const resp = await fetch('/api/parse', {
+    const resp = preParsed ? null : await fetch('/api/parse', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal,
@@ -1542,7 +1651,7 @@ async function parseJobRequirements(jobData, requestId, signal) {
         model: state.aiModel
       })
     });
-    const parsed = await resp.json();
+    const parsed = preParsed || await resp.json();
 
     if (!isCurrentDetailRequest(requestId)) return;
     if (parsed.error) {
